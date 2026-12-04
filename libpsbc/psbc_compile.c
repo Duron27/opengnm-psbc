@@ -34,6 +34,7 @@
 #include "radv_pipeline.h"
 #include "radv_descriptor_set.h"
 #include "sid.h"
+#include "vk_format.h"
 
 #include "crc32_sb.h"
 
@@ -220,6 +221,58 @@ typedef struct {
     bool neo;
 } BuildContext;
 
+/* Vertex input semantics describe VGPRs a fetch shader fills. A VS that
+ * loads its own inputs (no prolog) has none: listing them would make the
+ * runtime build a fetch shader for registers nothing reads. */
+static uint32_t vs_input_semantic_count(const BuildContext* ctx) {
+    if (ctx->stage == MESA_SHADER_VERTEX && !ctx->rinfo->vs.has_prolog)
+        return 0;
+    return util_bitcount64(ctx->nir->info.inputs_read);
+}
+
+/* Inline constants the runtime writes into user SGPRs, each as an
+ * IMM_ALUFLOATCONST input usage slot: push constant dwords (apislot = dword
+ * index), the VS base vertex (apislot 0xFE) and start instance (0xFF).
+ * Returns the count; writes the slots when out is not NULL. */
+static uint32_t inline_const_slots(const BuildContext* ctx, bool is_vs_family,
+                                   GnmInputUsageSlot* out) {
+    const struct radv_shader_args* a = ctx->rargs;
+    uint32_t n = 0;
+    uint64_t mask = a->ac.inline_push_const_mask;
+
+    for (uint32_t i = 0; mask; i++) {
+        const uint32_t dw = u_bit_scan64(&mask);
+        if (out) {
+            out[n] = (GnmInputUsageSlot){
+                .usagetype = GNM_SHINPUTUSAGE_IMM_ALUFLOATCONST,
+                .apislot = (uint8_t)dw,
+                .startregister =
+                    a->ac.args[a->ac.inline_push_consts[i].arg_index].offset,
+            };
+        }
+        n++;
+    }
+    if (is_vs_family && a->ac.base_vertex.used) {
+        if (out)
+            out[n] = (GnmInputUsageSlot){
+                .usagetype = GNM_SHINPUTUSAGE_IMM_ALUFLOATCONST,
+                .apislot = 0xFE,
+                .startregister = a->ac.args[a->ac.base_vertex.arg_index].offset,
+            };
+        n++;
+    }
+    if (is_vs_family && a->ac.start_instance.used) {
+        if (out)
+            out[n] = (GnmInputUsageSlot){
+                .usagetype = GNM_SHINPUTUSAGE_IMM_ALUFLOATCONST,
+                .apislot = 0xFF,
+                .startregister = a->ac.args[a->ac.start_instance.arg_index].offset,
+            };
+        n++;
+    }
+    return n;
+}
+
 /* Build the shader binary into a memory buffer instead of a file. */
 static PsbcResult buildshaderbinary(
     const BuildContext* ctx,
@@ -271,6 +324,10 @@ static PsbcResult buildshaderbinary(
     if (ctx->rargs->descriptors[0].used) {
         numinputslots += 1;
     }
+    numinputslots += inline_const_slots(ctx, is_vs_family, NULL);
+    if (ctx->rargs->ac.push_constants.used)
+        fprintf(stderr, "psbc: push constants are read through a pointer (not all"
+                        " inlined); the runtime only supplies inlined ones\n");
 
     uint32_t shspecificsize = headershsize(ctx->psbc_stage);
     shspecificsize += numinputslots * sizeof(GnmInputUsageSlot);
@@ -282,7 +339,7 @@ static PsbcResult buildshaderbinary(
     switch (ctx->stage) {
     case MESA_SHADER_VERTEX:
     case MESA_SHADER_TESS_EVAL:  /* DS outputs vertices like VS */
-        shspecificsize += util_bitcount64(ctx->nir->info.inputs_read) *
+        shspecificsize += vs_input_semantic_count(ctx) *
                           sizeof(GnmVertexInputSemantic);
         shspecificsize +=
             outputswritten * sizeof(GnmVertexExportSemantic);
@@ -434,7 +491,7 @@ static PsbcResult buildshaderbinary(
                         clip_dist_mask,
                 },
             .numinputsemantics =
-                util_bitcount64(ctx->nir->info.inputs_read),
+                vs_input_semantic_count(ctx),
             .numexportsemantics = outputswritten,
         };
         memcpy(buf + offset, &vsh, sizeof(vsh));
@@ -705,13 +762,19 @@ static PsbcResult buildshaderbinary(
         memcpy(buf + offset, &s, sizeof(s));
         offset += sizeof(s);
     }
+    {
+        GnmInputUsageSlot cs[AC_MAX_INLINE_PUSH_CONSTS + 2];
+        const uint32_t n = inline_const_slots(ctx, is_vs_family, cs);
+        memcpy(buf + offset, cs, n * sizeof(cs[0]));
+        offset += n * sizeof(cs[0]);
+    }
 
     /* write input/export semantics */
     switch (ctx->stage) {
     case MESA_SHADER_VERTEX:
     case MESA_SHADER_TESS_EVAL:  /* DS uses same semantics as VS */
         for (uint32_t i = 0;
-             i < util_bitcount64(ctx->nir->info.inputs_read); i += 1) {
+             i < vs_input_semantic_count(ctx); i += 1) {
             const GnmVertexInputSemantic input = {
                 .semantic = i,
                 .vgpr =
@@ -1132,7 +1195,7 @@ PsbcResult psbc_compile_shader(
     /* Construct radv_compiler_info */
     struct radv_compiler_info compiler_info = {0};
     compiler_info.ac = &ac_info;
-    compiler_info.hw.address32_hi = 0;
+    compiler_info.hw.address32_hi = opts->address32_hi;
     /* descriptor sizes used by the layout above */
     compiler_info.sampled_image_desc_size = 32;
     compiler_info.combined_image_sampler_desc_size = 48;
@@ -1216,6 +1279,32 @@ PsbcResult psbc_compile_shader(
     }
 
     struct radv_graphics_state_key gfx_state = {0};
+
+    /* The vertex input layout: radv lowers each input to a buffer load from
+     * the vertex buffer table, with no fetch shader. */
+    if (mesa_stage == MESA_SHADER_VERTEX && opts->vertex_attribs) {
+        for (uint32_t i = 0; i < opts->num_vertex_attribs; i++) {
+            const PsbcVertexAttrib* a = &opts->vertex_attribs[i];
+            const enum pipe_format f = vk_format_to_pipe_format((VkFormat)a->format);
+            if (a->location >= MAX_VERTEX_ATTRIBS || a->binding >= MAX_VBS ||
+                f == PIPE_FORMAT_NONE) {
+                fprintf(stderr, "psbc: vertex attribute at location %u (binding %u,"
+                                " format %u) is unsupported and reads as zero\n",
+                        a->location, a->binding, a->format);
+                continue;
+            }
+            gfx_state.vi.attributes_valid |= 1u << a->location;
+            gfx_state.vi.vertex_attribute_formats[a->location] = (uint8_t)f;
+            gfx_state.vi.vertex_attribute_bindings[a->location] = a->binding;
+            gfx_state.vi.vertex_attribute_offsets[a->location] = a->offset;
+            gfx_state.vi.vertex_attribute_strides[a->location] = a->stride;
+            if (a->per_instance) {
+                gfx_state.vi.instance_rate_inputs |= 1u << a->location;
+                gfx_state.vi.instance_rate_divisors[a->location] = 1;
+            }
+        }
+    }
+
     gfx_state.ps.epilog.spi_shader_col_format = V_028714_SPI_SHADER_FP16_ABGR;
     gfx_state.ps.epilog.color_is_int8 = 0xff;
     gfx_state.ps.has_epilog = false;
@@ -1224,6 +1313,15 @@ PsbcResult psbc_compile_shader(
         &compiler_info, nir, &stage.layout, &stage.key, &gfx_state,
         RADV_PIPELINE_GRAPHICS, false, &stage.info
     );
+
+    /* radv numbers vertex buffer descriptors by the bindings in use; the
+     * runtime's table has one per binding from 0 up, so count every binding
+     * below the highest used one. */
+    if (mesa_stage == MESA_SHADER_VERTEX && stage.info.vs.vb_desc_usage_mask &&
+        !stage.info.vs.use_per_attribute_vb_descs) {
+        stage.info.vs.vb_desc_usage_mask =
+            BITFIELD_MASK(util_last_bit(stage.info.vs.vb_desc_usage_mask));
+    }
 
     /* Assign parameter exports of the last pre-rasterization stage, normally
      * done when radv links the pipeline. Without it param_exports is 0 and all

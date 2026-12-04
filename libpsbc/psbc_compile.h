@@ -56,11 +56,37 @@ typedef struct {
     size_t  size;         /* Total size of data in bytes */
 } PsbcShaderOutput;
 
+/*
+ * One vertex attribute of the pipeline the vertex shader is compiled for.
+ * With vertex_attribs set, the vertex shader loads its own inputs from the
+ * vertex buffer table (PTR_VERTEXBUFFERTABLE): one 16-byte V# per binding,
+ * indexed by binding number, each with the binding's stride and record count
+ * and DST_SEL X,Y,Z,W. No fetch shader is needed or used.
+ */
+typedef struct {
+    uint32_t location;     /* VkVertexInputAttributeDescription::location */
+    uint32_t binding;      /* ::binding */
+    uint32_t format;       /* ::format (a VkFormat) */
+    uint32_t offset;       /* ::offset */
+    uint32_t stride;       /* the binding's stride */
+    uint32_t per_instance; /* the binding's input rate is per instance */
+} PsbcVertexAttrib;
+
 typedef struct {
     PsbcTarget  target;
     PsbcStage   stage;
     const char* entrypoint;  /* Default: "main" */
     bool        optimise;    /* Default: true */
+
+    /* High 32 bits of every table the shader gets a 32-bit pointer to
+     * (descriptor table, vertex buffer table). All tables must sit in this
+     * one 4 GB window. Default 0. */
+    uint32_t    address32_hi;
+
+    /* Vertex shaders: the vertex input layout (see PsbcVertexAttrib).
+     * Inputs without an attribute read as (0,0,0,1). */
+    uint32_t                num_vertex_attribs;
+    const PsbcVertexAttrib* vertex_attribs;
 } PsbcCompileOptions;
 
 /* === API === */
