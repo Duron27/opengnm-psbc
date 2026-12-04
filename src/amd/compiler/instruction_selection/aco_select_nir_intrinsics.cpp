@@ -5111,6 +5111,10 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
       break;
    }
    default:
+      /* isel_err prints the instruction through a memstream, which comes out
+       * empty on the PS4: name the intrinsic first. */
+      fprintf(stderr, "ACO: unimplemented intrinsic %s\n",
+              nir_intrinsic_infos[instr->intrinsic].name);
       isel_err(&instr->instr, "Unimplemented intrinsic instr");
       abort();
 

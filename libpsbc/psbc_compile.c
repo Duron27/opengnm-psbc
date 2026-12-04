@@ -789,24 +789,40 @@ static PsbcResult buildshaderbinary(
             memcpy(buf + offset, &input, sizeof(input));
             offset += sizeof(input);
         }
-        for (uint32_t i = 0; i < outputswritten; i += 1) {
-            const GnmVertexExportSemantic out = {
-                .semantic = 15 + i,
-                .outindex = i,
-                .exportf16 = 0,
-            };
-            memcpy(buf + offset, &out, sizeof(out));
-            offset += sizeof(out);
+        {
+            uint64_t out_mask = ctx->nir->info.outputs_written & ~VARYING_BIT_POS;
+            uint32_t out_idx = 0;
+            u_foreach_bit64(slot, out_mask) {
+                uint8_t param = ctx->rinfo->outinfo.vs_output_param_offset[slot];
+                if (param == AC_EXP_PARAM_UNDEFINED)
+                    param = (uint8_t)out_idx;
+                const GnmVertexExportSemantic out = {
+                    .semantic = (uint8_t)slot,
+                    .outindex = param,
+                    .exportf16 = 0,
+                };
+                memcpy(buf + offset, &out, sizeof(out));
+                offset += sizeof(out);
+                out_idx++;
+            }
         }
         break;
     case MESA_SHADER_FRAGMENT:
-        for (uint32_t i = 0;
-             i < util_bitcount64(ctx->nir->info.inputs_read); i += 1) {
-            const GnmPixelInputSemantic input = {
-                .semantic = 15 + i,
-            };
-            memcpy(buf + offset, &input, sizeof(input));
-            offset += sizeof(input);
+        {
+            uint64_t in_mask = ctx->nir->info.inputs_read;
+            uint32_t in_idx = 0;
+            uint32_t interp_mask = ctx->rinfo->ps.float32_shaded_mask |
+                                   ctx->rinfo->ps.float16_shaded_mask |
+                                   ctx->rinfo->ps.float16_hi_shaded_mask;
+            u_foreach_bit64(slot, in_mask) {
+                const GnmPixelInputSemantic input = {
+                    .semantic = (uint8_t)slot,
+                    .isflatshaded = (interp_mask & (1u << in_idx)) ? 0 : 1,
+                };
+                memcpy(buf + offset, &input, sizeof(input));
+                offset += sizeof(input);
+                in_idx++;
+            }
         }
         break;
     case MESA_SHADER_GEOMETRY:
@@ -1259,6 +1275,19 @@ PsbcResult psbc_compile_shader(
 
     /* Optimize NIR */
     radv_optimize_nir(nir, !opts->optimise);
+
+    /* Lower remaining dynamically-indexed private/temp arrays to if-else trees
+     * so ACO never sees unlowered load_deref/store_deref (and avoids scratch
+     * memory, since vulkan-ps4 does not bind a scratch ring). */
+    {
+        bool lowered_indirect = false;
+        NIR_PASS(lowered_indirect, nir, nir_lower_indirect_derefs_to_if_else_trees,
+                 nir_var_shader_temp | nir_var_function_temp, UINT32_MAX);
+        if (lowered_indirect) {
+            NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+            radv_optimize_nir(nir, !opts->optimise);
+        }
+    }
 
     /* Gather info again — outputs_read can be out-of-date */
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));

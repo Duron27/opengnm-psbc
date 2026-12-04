@@ -128,11 +128,65 @@ void vk_sampler_state_init(struct vk_sampler_state *state,
    memset(state, 0, sizeof(*state));
 }
 
-/* === From vk_format.c (excluded — compilation errors) === */
+/* === From vk_format.c (excluded — compilation errors) ===
+ * The buffer and colour formats: libpsbc's vertex input layout
+ * (PsbcVertexAttrib.format) goes through here, and radv looks up
+ * attachment formats with it. Block-compressed, depth and YCbCr formats
+ * stay PIPE_FORMAT_NONE. */
 #include "vk_format.h"
 enum pipe_format vk_format_to_pipe_format(VkFormat vkformat)
 {
-   return PIPE_FORMAT_NONE;
+#define F(vk, pipe) case VK_FORMAT_##vk: return PIPE_FORMAT_##pipe;
+#define N4(bits, vks, ps)                                            \
+   F(R##bits##vks,                     R##bits##ps)                  \
+   F(R##bits##G##bits##vks,            R##bits##G##bits##ps)         \
+   F(R##bits##G##bits##B##bits##vks,   R##bits##G##bits##B##bits##ps) \
+   F(R##bits##G##bits##B##bits##A##bits##vks, R##bits##G##bits##B##bits##A##bits##ps)
+   switch (vkformat) {
+   N4(8, _UNORM, _UNORM)   N4(8, _SNORM, _SNORM)
+   N4(8, _USCALED, _USCALED) N4(8, _SSCALED, _SSCALED)
+   N4(8, _UINT, _UINT)     N4(8, _SINT, _SINT)
+   N4(8, _SRGB, _SRGB)
+   N4(16, _UNORM, _UNORM)  N4(16, _SNORM, _SNORM)
+   N4(16, _USCALED, _USCALED) N4(16, _SSCALED, _SSCALED)
+   N4(16, _UINT, _UINT)    N4(16, _SINT, _SINT)
+   N4(16, _SFLOAT, _FLOAT)
+   N4(32, _UINT, _UINT)    N4(32, _SINT, _SINT)
+   N4(32, _SFLOAT, _FLOAT)
+   F(B8G8R8A8_UNORM, B8G8R8A8_UNORM)
+   F(B8G8R8A8_SNORM, B8G8R8A8_SNORM)
+   F(B8G8R8A8_UINT, B8G8R8A8_UINT)
+   F(B8G8R8A8_SINT, B8G8R8A8_SINT)
+   F(B8G8R8A8_SRGB, B8G8R8A8_SRGB)
+   F(B8G8R8_UNORM, B8G8R8_UNORM)
+   F(A8B8G8R8_UNORM_PACK32, R8G8B8A8_UNORM)
+   F(A8B8G8R8_SNORM_PACK32, R8G8B8A8_SNORM)
+   F(A8B8G8R8_UINT_PACK32, R8G8B8A8_UINT)
+   F(A8B8G8R8_SINT_PACK32, R8G8B8A8_SINT)
+   F(A8B8G8R8_SRGB_PACK32, R8G8B8A8_SRGB)
+   F(A2B10G10R10_UNORM_PACK32, R10G10B10A2_UNORM)
+   F(A2B10G10R10_SNORM_PACK32, R10G10B10A2_SNORM)
+   F(A2B10G10R10_USCALED_PACK32, R10G10B10A2_USCALED)
+   F(A2B10G10R10_SSCALED_PACK32, R10G10B10A2_SSCALED)
+   F(A2B10G10R10_UINT_PACK32, R10G10B10A2_UINT)
+   F(A2B10G10R10_SINT_PACK32, R10G10B10A2_SINT)
+   F(A2R10G10B10_UNORM_PACK32, B10G10R10A2_UNORM)
+   F(A2R10G10B10_SNORM_PACK32, B10G10R10A2_SNORM)
+   F(A2R10G10B10_USCALED_PACK32, B10G10R10A2_USCALED)
+   F(A2R10G10B10_SSCALED_PACK32, B10G10R10A2_SSCALED)
+   F(A2R10G10B10_UINT_PACK32, B10G10R10A2_UINT)
+   F(A2R10G10B10_SINT_PACK32, B10G10R10A2_SINT)
+   F(B10G11R11_UFLOAT_PACK32, R11G11B10_FLOAT)
+   F(E5B9G9R9_UFLOAT_PACK32, R9G9B9E5_FLOAT)
+   F(R5G6B5_UNORM_PACK16, B5G6R5_UNORM)
+   F(B5G6R5_UNORM_PACK16, R5G6B5_UNORM)
+   F(A1R5G5B5_UNORM_PACK16, B5G5R5A1_UNORM)
+   F(R4G4B4A4_UNORM_PACK16, A4B4G4R4_UNORM)
+   F(B4G4R4A4_UNORM_PACK16, A4R4G4B4_UNORM)
+   default: return PIPE_FORMAT_NONE;
+   }
+#undef N4
+#undef F
 }
 
 const struct vk_format_ycbcr_info *vk_format_get_ycbcr_info(VkFormat format)

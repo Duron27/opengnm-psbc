@@ -101,6 +101,19 @@ size_t u_printf_length(const char *fmt, va_list untouched_args)
 #else
    size = vsnprintf(&junk, 1, fmt, args);
 #endif
+#if defined(__ORBIS__) || defined(__PS4__)
+   /* The PS4 libc's vsnprintf returns -1 for some formats glibc accepts
+    * when the buffer is too small: measure into a real buffer instead,
+    * and fall back to the format's own length rather than abort. */
+   if (size < 0) {
+      static char big[16384];
+      va_list again;
+      va_copy(again, untouched_args);
+      int n = vsnprintf(big, sizeof(big), fmt, again);
+      va_end(again);
+      size = n >= 0 ? n : (int)strlen(fmt);
+   }
+#endif
    assert(size >= 0);
 
    va_end(args);
